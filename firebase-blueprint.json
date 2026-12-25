@@ -1,0 +1,181 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Private user voice, language, and avatar preferences.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this profile."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Preferred display name shown inside calls."
+        },
+        "spokenLanguage": {
+          "type": "string",
+          "description": "ISO language code the user speaks."
+        },
+        "targetLanguage": {
+          "type": "string",
+          "description": "ISO language code the user wants to hear."
+        },
+        "avatarStyle": {
+          "type": "string",
+          "enum": ["MALE", "FEMALE"],
+          "description": "Selected 3D avatar model style."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp written with FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "displayName", "spokenLanguage", "targetLanguage", "avatarStyle", "createdAt", "updatedAt"]
+    },
+    "CallRoom": {
+      "title": "Call Room",
+      "description": "Shareable multilingual voice call room supporting solo test or two-user sync.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "description": "6-character uppercase room code matching the document ID."
+        },
+        "hostId": {
+          "type": "string",
+          "description": "UID of the user who created the room."
+        },
+        "guestId": {
+          "type": "string",
+          "description": "Optional UID of the partner who joined the room."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Bounded list of up to 2 participant UIDs."
+        },
+        "hostName": {
+          "type": "string",
+          "description": "Display name of the host."
+        },
+        "guestName": {
+          "type": "string",
+          "description": "Optional display name of the guest."
+        },
+        "hostSpokenLang": {
+          "type": "string",
+          "description": "Language code spoken by the host."
+        },
+        "hostTargetLang": {
+          "type": "string",
+          "description": "Language code the host wants to hear."
+        },
+        "guestSpokenLang": {
+          "type": "string",
+          "description": "Optional language code spoken by the guest."
+        },
+        "guestTargetLang": {
+          "type": "string",
+          "description": "Optional language code the guest wants to hear."
+        },
+        "hostAvatar": {
+          "type": "string",
+          "enum": ["MALE", "FEMALE"],
+          "description": "Host 3D avatar choice."
+        },
+        "guestAvatar": {
+          "type": "string",
+          "enum": ["MALE", "FEMALE"],
+          "description": "Optional guest 3D avatar choice."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["LIVE_ROOM", "SOLO_TEST"],
+          "description": "Whether this room is a shareable call or solo translation session."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["WAITING", "ACTIVE", "ENDED"],
+          "description": "Lifecycle status; ENDED is terminal."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp written with FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["roomCode", "hostId", "memberUids", "hostName", "hostSpokenLang", "hostTargetLang", "hostAvatar", "mode", "status", "createdAt", "updatedAt"]
+    },
+    "Utterance": {
+      "title": "Utterance",
+      "description": "Immutable live transcript and translation caption posted to a call room.",
+      "type": "object",
+      "properties": {
+        "senderId": {
+          "type": "string",
+          "description": "UID of the speaking participant."
+        },
+        "senderName": {
+          "type": "string",
+          "description": "Display name of the speaker."
+        },
+        "senderAvatar": {
+          "type": "string",
+          "enum": ["MALE", "FEMALE"],
+          "description": "Avatar style of the speaker."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Denormalized participant UIDs from the parent room for local list-rule evaluation."
+        },
+        "sourceLang": {
+          "type": "string",
+          "description": "Original spoken language code."
+        },
+        "targetLang": {
+          "type": "string",
+          "description": "Translated target language code."
+        },
+        "originalText": {
+          "type": "string",
+          "description": "Original transcript text."
+        },
+        "translatedText": {
+          "type": "string",
+          "description": "Translated speech text."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["senderId", "senderName", "senderAvatar", "memberUids", "sourceLang", "targetLang", "originalText", "translatedText", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user saved preferences for voice call setup."
+    },
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/CallRoom" },
+      "description": "Active and recent shareable translation call rooms."
+    },
+    "/rooms/{roomId}/utterances/{utteranceId}": {
+      "schema": { "$ref": "#/entities/Utterance" },
+      "description": "Real-time translated captions synchronized inside a room."
+    }
+  }
+}

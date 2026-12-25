@@ -1,0 +1,6 @@
+{
+  "name": "Bol3D",
+  "description": "Real-time multilingual voice call app featuring an interactive lip-synced 3D avatar and live Gemini translation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

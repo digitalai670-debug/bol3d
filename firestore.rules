@@ -1,0 +1,215 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global safety net (default deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared hardened helper primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
+    }
+
+    function isValidLang(code) {
+      return code is string && code.size() >= 2 && code.size() <= 10 && code.matches('^[a-zA-Z\\-]+$');
+    }
+
+    function isValidAvatar(avatar) {
+      return avatar is string && avatar in ['MALE', 'FEMALE'];
+    }
+
+    function isValidMode(mode) {
+      return mode is string && mode in ['LIVE_ROOM', 'SOLO_TEST'];
+    }
+
+    function isValidStatus(status) {
+      return status is string && status in ['WAITING', 'ACTIVE', 'ENDED'];
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidMemberList(members) {
+      return members is list &&
+             members.size() >= 1 &&
+             members.size() <= 2 &&
+             members[0] is string &&
+             members[0].size() >= 1 &&
+             members[0].size() <= 128 &&
+             (members.size() == 1 || (members[1] is string && members[1].size() >= 1 && members[1].size() <= 128 && members[1] != members[0]));
+    }
+
+    // --- User Profile Validation ---
+    function isValidUserProfile(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50 &&
+             isValidLang(data.spokenLanguage) &&
+             isValidLang(data.targetLanguage) &&
+             isValidAvatar(data.avatarStyle) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if isSignedIn() && request.auth.uid == userId;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'spokenLanguage', 'targetLanguage', 'avatarStyle', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'spokenLanguage', 'targetLanguage', 'avatarStyle', 'createdAt', 'updatedAt']) &&
+                       isValidUserProfile(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       isValidUserProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'spokenLanguage', 'targetLanguage', 'avatarStyle', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // --- Call Room Validation ---
+    function isValidRoom(data) {
+      return isValidRoomCode(data.roomCode) &&
+             data.hostId is string && data.hostId.size() >= 1 && data.hostId.size() <= 128 &&
+             (!('guestId' in data) || (data.guestId is string && data.guestId.size() >= 1 && data.guestId.size() <= 128 && data.guestId != data.hostId)) &&
+             isValidMemberList(data.memberUids) &&
+             data.memberUids[0] == data.hostId &&
+             data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 50 &&
+             (!('guestName' in data) || (data.guestName is string && data.guestName.size() >= 1 && data.guestName.size() <= 50)) &&
+             isValidLang(data.hostSpokenLang) &&
+             isValidLang(data.hostTargetLang) &&
+             (!('guestSpokenLang' in data) || isValidLang(data.guestSpokenLang)) &&
+             (!('guestTargetLang' in data) || isValidLang(data.guestTargetLang)) &&
+             isValidAvatar(data.hostAvatar) &&
+             (!('guestAvatar' in data) || isValidAvatar(data.guestAvatar)) &&
+             isValidMode(data.mode) &&
+             isValidStatus(data.status) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    match /rooms/{roomId} {
+      // Members can read their rooms; any signed-in user with the exact room code may get a WAITING live room to join.
+      allow get: if isSignedIn() &&
+                    isValidRoomCode(roomId) &&
+                    (request.auth.uid in existing().memberUids ||
+                     (existing().mode == 'LIVE_ROOM' && existing().status == 'WAITING'));
+
+      // Secure list query: strictly scoped to participant membership.
+      allow list: if isSignedIn() &&
+                     request.auth.uid in resource.data.memberUids;
+
+      allow create: if isSignedIn() &&
+                       isValidRoomCode(roomId) &&
+                       incoming().keys().hasAll(['roomCode', 'hostId', 'memberUids', 'hostName', 'hostSpokenLang', 'hostTargetLang', 'hostAvatar', 'mode', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['roomCode', 'hostId', 'memberUids', 'hostName', 'hostSpokenLang', 'hostTargetLang', 'hostAvatar', 'mode', 'status', 'createdAt', 'updatedAt']) &&
+                       isValidRoom(incoming()) &&
+                       incoming().roomCode == roomId &&
+                       incoming().hostId == request.auth.uid &&
+                       incoming().memberUids.size() == 1 &&
+                       incoming().memberUids[0] == request.auth.uid &&
+                       incoming().status in ['WAITING', 'ACTIVE'];
+
+      allow update: if isSignedIn() &&
+                       isValidRoomCode(roomId) &&
+                       isValidRoom(incoming()) &&
+                       existing().status != 'ENDED' &&
+                       incoming().roomCode == existing().roomCode &&
+                       incoming().hostId == existing().hostId &&
+                       incoming().mode == existing().mode &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         // Action 1: Host updates own language/avatar/name/status
+                         (request.auth.uid == existing().hostId &&
+                          incoming().memberUids == existing().memberUids &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['hostName', 'hostSpokenLang', 'hostTargetLang', 'hostAvatar', 'status', 'updatedAt'])) ||
+                         // Action 2: Joined guest updates own language/avatar/name/status
+                         (('guestId' in existing()) &&
+                          request.auth.uid == existing().guestId &&
+                          incoming().guestId == existing().guestId &&
+                          incoming().memberUids == existing().memberUids &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['guestName', 'guestSpokenLang', 'guestTargetLang', 'guestAvatar', 'status', 'updatedAt'])) ||
+                         // Action 3: Second user joins a WAITING live room
+                         (existing().mode == 'LIVE_ROOM' &&
+                          existing().status == 'WAITING' &&
+                          !('guestId' in existing()) &&
+                          request.auth.uid != existing().hostId &&
+                          incoming().guestId == request.auth.uid &&
+                          incoming().memberUids.size() == 2 &&
+                          incoming().memberUids[0] == existing().hostId &&
+                          incoming().memberUids[1] == request.auth.uid &&
+                          incoming().status == 'ACTIVE' &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['guestId', 'memberUids', 'guestName', 'guestSpokenLang', 'guestTargetLang', 'guestAvatar', 'status', 'updatedAt']))
+                       );
+
+      allow delete: if isSignedIn() &&
+                       isValidRoomCode(roomId) &&
+                       existing().hostId == request.auth.uid;
+
+      // --- Utterance Subcollection Validation ---
+      function isValidUtterance(data) {
+        return data.senderId is string && data.senderId == request.auth.uid &&
+               data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 50 &&
+               isValidAvatar(data.senderAvatar) &&
+               isValidMemberList(data.memberUids) &&
+               (request.auth.uid in data.memberUids) &&
+               isValidLang(data.sourceLang) &&
+               isValidLang(data.targetLang) &&
+               data.originalText is string && data.originalText.size() >= 1 && data.originalText.size() <= 2000 &&
+               data.translatedText is string && data.translatedText.size() >= 1 && data.translatedText.size() <= 2000 &&
+               isValidTimestamp(data.createdAt);
+      }
+
+      match /utterances/{utteranceId} {
+        allow get: if isSignedIn() &&
+                      isValidRoomCode(roomId) &&
+                      isValidId(utteranceId) &&
+                      request.auth.uid in existing().memberUids;
+
+        allow list: if isSignedIn() &&
+                       request.auth.uid in resource.data.memberUids;
+
+        allow create: if isSignedIn() &&
+                         isValidRoomCode(roomId) &&
+                         isValidId(utteranceId) &&
+                         incoming().keys().hasAll(['senderId', 'senderName', 'senderAvatar', 'memberUids', 'sourceLang', 'targetLang', 'originalText', 'translatedText', 'createdAt']) &&
+                         incoming().keys().hasOnly(['senderId', 'senderName', 'senderAvatar', 'memberUids', 'sourceLang', 'targetLang', 'originalText', 'translatedText', 'createdAt']) &&
+                         isValidUtterance(incoming()) &&
+                         exists(/databases/$(database)/documents/rooms/$(roomId)) &&
+                         get(/databases/$(database)/documents/rooms/$(roomId)).data.status != 'ENDED' &&
+                         request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.memberUids &&
+                         incoming().memberUids == get(/databases/$(database)/documents/rooms/$(roomId)).data.memberUids;
+
+        allow update: if false;
+
+        allow delete: if isSignedIn() &&
+                         isValidRoomCode(roomId) &&
+                         isValidId(utteranceId) &&
+                         existing().senderId == request.auth.uid;
+      }
+    }
+  }
+}
