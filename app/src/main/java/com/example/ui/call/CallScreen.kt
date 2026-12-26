@@ -1,6 +1,7 @@
 package com.example.ui.call
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
@@ -50,6 +51,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -59,6 +61,7 @@ import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.SuggestionChipDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -86,6 +89,7 @@ import com.example.audio.MicTelemetry
 import com.example.model.AvatarStyle
 import com.example.model.CallPhase
 import com.example.model.LanguageOption
+import com.example.model.RoomStatus
 import com.example.model.Utterance
 import com.example.model.VisemeState
 import com.example.ui.components.Avatar3DView
@@ -145,6 +149,7 @@ fun CallScreen(
     }
 
     val room = uiState.activeRoom
+    val isRoomEnded = room?.status == RoomStatus.ENDED.name
     val activeSpectrum = if (micTelemetry.active) micTelemetry.spectrum else visemeState.spectrum
     val activeWaveColor = when (uiState.callPhase) {
         CallPhase.LISTENING -> LiveEmerald
@@ -157,13 +162,17 @@ fun CallScreen(
         uiState.callPhase == CallPhase.SPEAKING ||
         uiState.callPhase == CallPhase.TRANSLATING
 
-    val phaseLabel = when (uiState.callPhase) {
-        CallPhase.LISTENING -> stringResource(R.string.status_listening)
-        CallPhase.TRANSLATING -> stringResource(R.string.status_translating)
-        CallPhase.SPEAKING -> stringResource(R.string.status_speaking)
-        CallPhase.MUTED -> stringResource(R.string.status_muted)
-        CallPhase.WAITING_PARTNER -> stringResource(R.string.status_waiting_guest)
-        CallPhase.READY -> stringResource(R.string.status_ready)
+    val phaseLabel = if (isRoomEnded) {
+        "Call ended"
+    } else {
+        when (uiState.callPhase) {
+            CallPhase.LISTENING -> stringResource(R.string.status_listening)
+            CallPhase.TRANSLATING -> stringResource(R.string.status_translating)
+            CallPhase.SPEAKING -> stringResource(R.string.status_speaking)
+            CallPhase.MUTED -> stringResource(R.string.status_muted)
+            CallPhase.WAITING_PARTNER -> stringResource(R.string.status_waiting_guest)
+            CallPhase.READY -> stringResource(R.string.status_ready)
+        }
     }
 
     val backdropPreview = if (LocalInspectionMode.current) {
@@ -178,7 +187,11 @@ fun CallScreen(
             putExtra(Intent.EXTRA_SUBJECT, context.getString(R.string.share_room_subject))
             putExtra(Intent.EXTRA_TEXT, shareText)
         }
-        context.startActivity(Intent.createChooser(intent, "Share Bol3D Room"))
+        try {
+            context.startActivity(Intent.createChooser(intent, "Share Bol3D Room"))
+        } catch (_: ActivityNotFoundException) {
+            // Device has no share handler available; ignore gracefully without crashing.
+        }
     }
 
     val requestMicAndCapture = {
@@ -367,6 +380,37 @@ fun CallScreen(
                 }
             }
 
+            if (isRoomEnded) {
+                Surface(
+                    color = EndCallCoral.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, EndCallCoral.copy(alpha = 0.45f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "This call has ended.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        TextButton(
+                            onClick = onEndCall,
+                            modifier = Modifier.testTag("back_to_lobby_button"),
+                        ) {
+                            Text("Back to Lobby", color = ElectricCyan)
+                        }
+                    }
+                }
+            }
+
             if (showPermissionHint) {
                 Surface(
                     color = WarmAmber.copy(alpha = 0.16f),
@@ -513,13 +557,13 @@ fun CallScreen(
                                         draftText = ""
                                     }
                                 },
-                                enabled = draftText.isNotBlank() && uiState.callPhase != CallPhase.TRANSLATING,
+                                enabled = draftText.isNotBlank() && uiState.callPhase != CallPhase.TRANSLATING && !isRoomEnded,
                                 modifier = Modifier.testTag("send_phrase_button"),
                             ) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Rounded.Send,
                                     contentDescription = stringResource(R.string.cd_send_message),
-                                    tint = if (draftText.isNotBlank()) ElectricCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    tint = if (draftText.isNotBlank() && !isRoomEnded) ElectricCyan else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                         }
@@ -568,25 +612,35 @@ fun CallScreen(
                     )
 
                     // Primary Speak / Stop Capture FAB inside dock
+                    val isTranslating = uiState.callPhase == CallPhase.TRANSLATING
+                    val speakEnabled = !uiState.isMuted && !isTranslating && !isRoomEnded
                     Surface(
                         color = when {
                             uiState.callPhase == CallPhase.LISTENING -> LiveEmerald
-                            uiState.isMuted -> ObsidianBorder
+                            !speakEnabled -> ObsidianBorder
                             else -> ElectricCyan
                         },
                         shape = CircleShape,
                         modifier = Modifier
                             .size(62.dp)
-                            .clickable(enabled = !uiState.isMuted) { requestMicAndCapture() }
+                            .clickable(enabled = speakEnabled) { requestMicAndCapture() }
                             .testTag("speak_button"),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (uiState.callPhase == CallPhase.LISTENING) Icons.Rounded.Stop else Icons.Rounded.Translate,
-                                contentDescription = "Speak to translate",
-                                tint = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.size(28.dp),
-                            )
+                            if (isTranslating) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(26.dp),
+                                    color = ElectricCyan,
+                                    strokeWidth = 2.6.dp,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = if (uiState.callPhase == CallPhase.LISTENING) Icons.Rounded.Stop else Icons.Rounded.Translate,
+                                    contentDescription = "Speak to translate",
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(28.dp),
+                                )
+                            }
                         }
                     }
 

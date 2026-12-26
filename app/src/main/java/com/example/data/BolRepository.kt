@@ -17,13 +17,19 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeout
 import java.security.SecureRandom
+
+class AuthRequiredException(
+    message: String = "Please sign in with Google to continue.",
+) : IllegalStateException(message)
 
 class BolRepository(
     private val db: FirebaseFirestore,
@@ -38,8 +44,23 @@ class BolRepository(
     private val random = SecureRandom()
 
     private fun requireUserId(): String =
-        auth.currentUser?.uid
-            ?: throw IllegalStateException("Please sign in with Google to continue.")
+        auth.currentUser?.uid ?: throw AuthRequiredException()
+
+    private fun friendlyError(error: Throwable, fallback: String): Throwable {
+        val fsError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        return when (fsError?.code) {
+            FirebaseFirestoreException.Code.UNAUTHENTICATED ->
+                AuthRequiredException("Your session expired. Please sign in with Google again.")
+            FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                IllegalStateException("Access denied by database rules. Please sign out and sign in again.")
+            FirebaseFirestoreException.Code.UNAVAILABLE,
+            FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
+                IllegalStateException("Network unavailable or timed out. Check your internet connection and try again.")
+            else -> if (error.message.isNullOrBlank()) IllegalStateException(fallback, error) else error
+        }
+    }
 
     fun generateRoomCode(): String {
         val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -81,41 +102,45 @@ class BolRepository(
         targetLanguage: String,
         avatarStyle: AvatarStyle,
     ): Result<Unit> {
-        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in."))
+        val uid = auth.currentUser?.uid ?: return Result.failure(AuthRequiredException())
         val path = "users/$uid"
         return try {
             val cleanName = displayName.trim().take(50).ifBlank { "Speaker" }
-            val docRef = db.collection("users").document(uid)
-            val existing = docRef.get().await()
-            if (existing.exists()) {
-                docRef.update(
-                    mapOf(
-                        "displayName" to cleanName,
-                        "spokenLanguage" to spokenLanguage,
-                        "targetLanguage" to targetLanguage,
-                        "avatarStyle" to avatarStyle.name,
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
-            } else {
-                docRef.set(
-                    mapOf(
-                        "userId" to uid,
-                        "displayName" to cleanName,
-                        "spokenLanguage" to spokenLanguage,
-                        "targetLanguage" to targetLanguage,
-                        "avatarStyle" to avatarStyle.name,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
+            withTimeout(PROFILE_TIMEOUT_MS) {
+                val docRef = db.collection("users").document(uid)
+                val existing = docRef.get().await()
+                if (existing.exists()) {
+                    docRef.update(
+                        mapOf(
+                            "displayName" to cleanName,
+                            "spokenLanguage" to spokenLanguage,
+                            "targetLanguage" to targetLanguage,
+                            "avatarStyle" to avatarStyle.name,
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        )
+                    ).await()
+                } else {
+                    docRef.set(
+                        mapOf(
+                            "userId" to uid,
+                            "displayName" to cleanName,
+                            "spokenLanguage" to spokenLanguage,
+                            "targetLanguage" to targetLanguage,
+                            "avatarStyle" to avatarStyle.name,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        )
+                    ).await()
+                }
             }
             Result.success(Unit)
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(IllegalStateException("Saving profile timed out. Please check your connection."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, path)
-            Result.failure(e)
+            Result.failure(friendlyError(e, "Could not save your profile."))
         }
     }
 
@@ -221,7 +246,9 @@ class BolRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp(),
             )
-            db.collection("rooms").document(code).set(payload).await()
+            withTimeout(ROOM_TIMEOUT_MS) {
+                db.collection("rooms").document(code).set(payload).await()
+            }
             val created = CallRoom(
                 id = code,
                 roomCode = code,
@@ -235,11 +262,13 @@ class BolRepository(
                 status = status.name,
             )
             Result.success(created)
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(IllegalStateException("Room creation timed out. Check your internet connection and try again."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, docPath)
-            Result.failure(e)
+            Result.failure(friendlyError(e, "Could not create room."))
         }
     }
 
@@ -256,7 +285,7 @@ class BolRepository(
             val uid = requireUserId()
             require(code.matches(Regex("^[A-Z0-9]{6}$"))) { "Enter a valid 6-character room code." }
             val docRef = db.collection("rooms").document(code)
-            val snap = docRef.get().await()
+            val snap = withTimeout(ROOM_TIMEOUT_MS) { docRef.get().await() }
             if (!snap.exists()) {
                 return Result.failure(IllegalArgumentException("Room $code was not found."))
             }
@@ -277,18 +306,20 @@ class BolRepository(
 
             val cleanName = guestName.trim().take(50).ifBlank { "Guest" }
             val updatedMembers = listOf(room.hostId, uid)
-            docRef.update(
-                mapOf(
-                    "guestId" to uid,
-                    "memberUids" to updatedMembers,
-                    "guestName" to cleanName,
-                    "guestSpokenLang" to spokenLang,
-                    "guestTargetLang" to targetLang,
-                    "guestAvatar" to avatarStyle.name,
-                    "status" to RoomStatus.ACTIVE.name,
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-            ).await()
+            withTimeout(ROOM_TIMEOUT_MS) {
+                docRef.update(
+                    mapOf(
+                        "guestId" to uid,
+                        "memberUids" to updatedMembers,
+                        "guestName" to cleanName,
+                        "guestSpokenLang" to spokenLang,
+                        "guestTargetLang" to targetLang,
+                        "guestAvatar" to avatarStyle.name,
+                        "status" to RoomStatus.ACTIVE.name,
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                ).await()
+            }
 
             Result.success(
                 room.copy(
@@ -301,11 +332,13 @@ class BolRepository(
                     status = RoomStatus.ACTIVE.name,
                 )
             )
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(IllegalStateException("Joining room timed out. Check your internet connection and try again."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+            Result.failure(friendlyError(e, "Could not join room $code."))
         }
     }
 
@@ -335,13 +368,17 @@ class BolRepository(
                     "updatedAt" to FieldValue.serverTimestamp(),
                 )
             }
-            db.collection("rooms").document(code).update(updates).await()
+            withTimeout(ROOM_TIMEOUT_MS) {
+                db.collection("rooms").document(code).update(updates).await()
+            }
             Result.success(Unit)
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(IllegalStateException("Updating call settings timed out. Check your connection."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+            Result.failure(friendlyError(e, "Could not update call settings."))
         }
     }
 
@@ -350,18 +387,22 @@ class BolRepository(
         val path = "rooms/$code"
         return try {
             requireUserId()
-            db.collection("rooms").document(code).update(
-                mapOf(
-                    "status" to RoomStatus.ENDED.name,
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-            ).await()
+            withTimeout(ROOM_TIMEOUT_MS) {
+                db.collection("rooms").document(code).update(
+                    mapOf(
+                        "status" to RoomStatus.ENDED.name,
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                ).await()
+            }
             Result.success(Unit)
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(IllegalStateException("Ending call timed out. Check your connection."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+            Result.failure(friendlyError(e, "Could not end room."))
         }
     }
 
@@ -400,7 +441,12 @@ class BolRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, path)
-            Result.failure(e)
+            Result.failure(friendlyError(e, "Failed to send caption."))
         }
+    }
+
+    private companion object {
+        const val PROFILE_TIMEOUT_MS = 12_000L
+        const val ROOM_TIMEOUT_MS = 15_000L
     }
 }

@@ -23,7 +23,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -42,6 +45,8 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
 
 class MainActivity : ComponentActivity() {
+    private var deepLinkRoomCode by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -49,7 +54,7 @@ class MainActivity : ComponentActivity() {
         configureAppCheck(this, intent)
 
         enableEdgeToEdge()
-        val deepLinkRoomCode = extractRoomCodeFromIntent(intent)
+        deepLinkRoomCode = extractRoomCodeFromIntent(intent)
 
         setContent {
             Bol3DTheme {
@@ -61,6 +66,9 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        extractRoomCodeFromIntent(intent)?.let { code ->
+            deepLinkRoomCode = code
+        }
     }
 
     private fun extractRoomCodeFromIntent(intent: Intent?): String? {
@@ -78,26 +86,52 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun BolAppContent(initialRoomCode: String?) {
     var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+    var authNotice by remember { mutableStateOf<String?>(null) }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    DisposableEffect(Unit) {
+    DisposableEffect(lifecycleOwner) {
         val listener = FirebaseAuth.AuthStateListener { auth ->
             currentUser = auth.currentUser
         }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                currentUser = Firebase.auth.currentUser
+            }
+        }
         Firebase.auth.addAuthStateListener(listener)
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             Firebase.auth.removeAuthStateListener(listener)
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
     val user = currentUser
-    val uid = user?.uid ?: "guest-local-user"
-    val displayName = user?.displayName?.takeIf { it.isNotBlank() } ?: "Guest"
-    key(uid) {
-        BolAuthenticatedShell(
-            currentUserId = uid,
-            initialDisplayName = displayName,
-            initialRoomCode = initialRoomCode,
+    if (user == null) {
+        AuthScreen(
+            onAuthSuccess = {
+                authNotice = null
+                currentUser = Firebase.auth.currentUser
+            },
+            initialMessage = authNotice,
         )
+    } else {
+        val uid = user.uid
+        key(uid) {
+            BolAuthenticatedShell(
+                currentUserId = uid,
+                initialDisplayName = user.displayName ?: "",
+                initialEmail = user.email ?: "",
+                initialRoomCode = initialRoomCode,
+                onRequireAuth = { msg ->
+                    if (currentUser != null) {
+                        authNotice = msg
+                        Firebase.auth.signOut()
+                        currentUser = null
+                    }
+                },
+            )
+        }
     }
 }
 
@@ -105,7 +139,9 @@ private fun BolAppContent(initialRoomCode: String?) {
 private fun BolAuthenticatedShell(
     currentUserId: String,
     initialDisplayName: String,
+    initialEmail: String,
     initialRoomCode: String?,
+    onRequireAuth: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -125,6 +161,8 @@ private fun BolAuthenticatedShell(
                     repository = BolRepository(db),
                     currentUserId = currentUserId,
                     initialDisplayName = initialDisplayName,
+                    initialEmail = initialEmail,
+                    onRequireAuth = onRequireAuth,
                 )
             }
         }

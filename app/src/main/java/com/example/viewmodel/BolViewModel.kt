@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.audio.AudioCaptureManager
 import com.example.audio.SpeechAndVisemeEngine
+import com.example.data.AuthRequiredException
 import com.example.data.BolRepository
 import com.example.data.GeminiTranslationService
 import com.example.model.AvatarStyle
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class BolUiState(
     val displayName: String = "",
@@ -45,6 +47,7 @@ data class BolUiState(
     val errorMessage: String? = null,
     val infoMessage: String? = null,
     val pendingJoinCode: String = "",
+    val userEmail: String = "",
 )
 
 class BolViewModel(
@@ -52,6 +55,8 @@ class BolViewModel(
     private val repository: BolRepository,
     private val currentUserId: String,
     initialDisplayName: String,
+    initialEmail: String = "",
+    private val onRequireAuth: (String) -> Unit = {},
     private val translator: GeminiTranslationService = GeminiTranslationService(),
 ) : ViewModel() {
 
@@ -59,7 +64,10 @@ class BolViewModel(
     private val speechEngine = SpeechAndVisemeEngine(app, viewModelScope)
 
     private val _uiState = MutableStateFlow(
-        BolUiState(displayName = initialDisplayName.ifBlank { "Speaker" })
+        BolUiState(
+            displayName = initialDisplayName.ifBlank { "Speaker" },
+            userEmail = initialEmail,
+        )
     )
     val uiState: StateFlow<BolUiState> = _uiState.asStateFlow()
 
@@ -70,6 +78,8 @@ class BolViewModel(
     private var roomObserverJob: Job? = null
     private var utteranceObserverJob: Job? = null
     private val spokenUtteranceIds = mutableSetOf<String>()
+    private val isProcessingAudio = AtomicBoolean(false)
+    private var hasLoadedInitialUtterances = false
 
     init {
         observeProfile()
@@ -121,12 +131,32 @@ class BolViewModel(
                         .filterIsInstance<FirebaseFirestoreException>()
                         .firstOrNull()
                     if (fsError == null && error is CancellationException) throw error
-                    Log.w(TAG, "Recent rooms observe error", fsError ?: error)
-                    _uiState.update { it.copy(errorMessage = (fsError ?: error).message ?: "Failed to load rooms.") }
+                    val resolved = fsError ?: error
+                    Log.w(TAG, "Recent rooms observe error", resolved)
+                    handleFailure(resolved, "Failed to load rooms.")
                 }
                 .collect { rooms ->
                     _uiState.update { it.copy(recentRooms = rooms) }
                 }
+        }
+    }
+
+    private fun handleFailure(error: Throwable, fallbackMessage: String) {
+        val fsError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        val isAuthLost = error is AuthRequiredException ||
+            fsError?.code == FirebaseFirestoreException.Code.UNAUTHENTICATED
+        if (isAuthLost) {
+            _uiState.update { it.copy(isBusy = false) }
+            onRequireAuth(error.message ?: "Your session expired. Please sign in with Google to continue.")
+        } else {
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    errorMessage = error.message ?: fallbackMessage,
+                )
+            }
         }
     }
 
@@ -200,7 +230,9 @@ class BolViewModel(
                     spokenLang = s.spokenLang.code,
                     targetLang = s.targetLang.code,
                     avatarStyle = s.avatarStyle,
-                )
+                ).onFailure { err ->
+                    handleFailure(err, "Could not sync call settings.")
+                }
             }
         }
     }
@@ -211,26 +243,30 @@ class BolViewModel(
         _uiState.update { it.copy(isBusy = true, errorMessage = null) }
         viewModelScope.launch {
             repository.saveUserProfile(name, s.spokenLang.code, s.targetLang.code, s.avatarStyle)
-            val result = repository.createRoom(
-                hostName = name,
-                spokenLang = s.spokenLang.code,
-                targetLang = s.targetLang.code,
-                avatarStyle = s.avatarStyle,
-                mode = mode,
-            )
-            result.fold(
-                onSuccess = { room ->
-                    enterRoom(room)
-                },
-                onFailure = { e ->
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            errorMessage = e.message ?: "Could not create room.",
-                        )
-                    }
-                },
-            )
+        }
+        viewModelScope.launch {
+            try {
+                val result = repository.createRoom(
+                    hostName = name,
+                    spokenLang = s.spokenLang.code,
+                    targetLang = s.targetLang.code,
+                    avatarStyle = s.avatarStyle,
+                    mode = mode,
+                )
+                result.fold(
+                    onSuccess = { room ->
+                        enterRoom(room)
+                    },
+                    onFailure = { e ->
+                        handleFailure(e, "Could not create room.")
+                    },
+                )
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(isBusy = false) }
+                throw e
+            } catch (e: Exception) {
+                handleFailure(e, "Could not create room.")
+            }
         }
     }
 
@@ -245,32 +281,38 @@ class BolViewModel(
         _uiState.update { it.copy(isBusy = true, errorMessage = null) }
         viewModelScope.launch {
             repository.saveUserProfile(name, s.spokenLang.code, s.targetLang.code, s.avatarStyle)
-            val result = repository.joinRoom(
-                rawCode = code,
-                guestName = name,
-                spokenLang = s.spokenLang.code,
-                targetLang = s.targetLang.code,
-                avatarStyle = s.avatarStyle,
-            )
-            result.fold(
-                onSuccess = { room ->
-                    _uiState.update { it.copy(pendingJoinCode = "") }
-                    enterRoom(room)
-                },
-                onFailure = { e ->
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            errorMessage = e.message ?: "Could not join room $code.",
-                        )
-                    }
-                },
-            )
+        }
+        viewModelScope.launch {
+            try {
+                val result = repository.joinRoom(
+                    rawCode = code,
+                    guestName = name,
+                    spokenLang = s.spokenLang.code,
+                    targetLang = s.targetLang.code,
+                    avatarStyle = s.avatarStyle,
+                )
+                result.fold(
+                    onSuccess = { room ->
+                        _uiState.update { it.copy(pendingJoinCode = "") }
+                        enterRoom(room)
+                    },
+                    onFailure = { e ->
+                        handleFailure(e, "Could not join room $code.")
+                    },
+                )
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(isBusy = false) }
+                throw e
+            } catch (e: Exception) {
+                handleFailure(e, "Could not join room $code.")
+            }
         }
     }
 
     private fun enterRoom(room: CallRoom) {
         spokenUtteranceIds.clear()
+        hasLoadedInitialUtterances = false
+        isProcessingAudio.set(false)
         roomObserverJob?.cancel()
         utteranceObserverJob?.cancel()
 
@@ -303,6 +345,12 @@ class BolViewModel(
                 .collect { updated ->
                     if (updated != null) {
                         val prev = _uiState.value.activeRoom
+                        val justEnded = updated.status == RoomStatus.ENDED.name && prev?.status != RoomStatus.ENDED.name
+                        if (justEnded) {
+                            audioCapture.cancelRecording(recordJob)
+                            recordJob = null
+                            speechEngine.stop()
+                        }
                         _uiState.update { st ->
                             val phase = when {
                                 updated.status == RoomStatus.ENDED.name -> CallPhase.READY
@@ -315,10 +363,11 @@ class BolViewModel(
                             st.copy(
                                 activeRoom = updated,
                                 callPhase = phase,
-                                infoMessage = if (prev?.guestId == null && updated.guestId != null) {
-                                    "${updated.guestName ?: "Partner"} joined the room!"
-                                } else {
-                                    st.infoMessage
+                                infoMessage = when {
+                                    justEnded -> "Call ended by partner."
+                                    prev?.guestId == null && updated.guestId != null ->
+                                        "${updated.guestName ?: "Partner"} joined the room!"
+                                    else -> st.infoMessage
                                 },
                             )
                         }
@@ -333,16 +382,20 @@ class BolViewModel(
                         .filterIsInstance<FirebaseFirestoreException>()
                         .firstOrNull()
                     if (fsError == null && error is CancellationException) throw error
-                    Log.w(TAG, "Utterances observe error", fsError ?: error)
-                    _uiState.update {
-                        it.copy(errorMessage = (fsError ?: error).message ?: "Failed to sync live captions.")
-                    }
+                    val resolved = fsError ?: error
+                    Log.w(TAG, "Utterances observe error", resolved)
+                    handleFailure(resolved, "Failed to sync live captions.")
                 }
                 .collect { list ->
                     val prevCount = _uiState.value.utterances.size
+                    val isInitialLoad = !hasLoadedInitialUtterances
+                    hasLoadedInitialUtterances = true
+                    if (isInitialLoad) {
+                        list.forEach { if (it.id.isNotBlank()) spokenUtteranceIds.add(it.id) }
+                    }
                     _uiState.update { it.copy(utterances = list) }
-                    // Auto-speak incoming partner utterances in two-user rooms
-                    if (list.size > prevCount) {
+                    // Auto-speak only new incoming partner utterances after initial join snapshot
+                    if (!isInitialLoad && list.size > prevCount) {
                         val latest = list.last()
                         if (latest.senderId != currentUserId && latest.id.isNotBlank() && spokenUtteranceIds.add(latest.id)) {
                             val activeLang = _uiState.value.targetLang
@@ -356,8 +409,15 @@ class BolViewModel(
 
     fun startOrStopVoiceCapture() {
         val state = _uiState.value
+        if (state.activeRoom?.status == RoomStatus.ENDED.name) {
+            _uiState.update { it.copy(infoMessage = "This call has ended. Return to the lobby to start a new call.") }
+            return
+        }
         if (state.isMuted) {
             _uiState.update { it.copy(infoMessage = "Unmute your mic to start speaking.") }
+            return
+        }
+        if (state.callPhase == CallPhase.TRANSLATING || isProcessingAudio.get()) {
             return
         }
         if (recordJob?.isActive == true) {
@@ -394,10 +454,12 @@ class BolViewModel(
     }
 
     private fun stopAndTranslateVoice() {
+        if (!isProcessingAudio.compareAndSet(false, true)) return
         val wav = audioCapture.stopAndBuildWav()
         recordJob?.cancel()
         recordJob = null
         if (wav.isEmpty()) {
+            isProcessingAudio.set(false)
             _uiState.update {
                 it.copy(
                     callPhase = CallPhase.READY,
@@ -409,7 +471,14 @@ class BolViewModel(
         }
 
         val state = _uiState.value
-        val room = state.activeRoom ?: return
+        val room = state.activeRoom ?: run {
+            isProcessingAudio.set(false)
+            return
+        }
+        if (room.status == RoomStatus.ENDED.name) {
+            isProcessingAudio.set(false)
+            return
+        }
         _uiState.update {
             it.copy(
                 callPhase = CallPhase.TRANSLATING,
@@ -439,7 +508,9 @@ class BolViewModel(
                     targetLang = state.targetLang.code,
                     originalText = result.originalText,
                     translatedText = result.translatedText,
-                )
+                ).onFailure { err ->
+                    handleFailure(err, "Translated locally, but could not sync caption.")
+                }
                 speakText(result.translatedText, state.targetLang, state.avatarStyle)
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Audio translation timed out", e)
@@ -459,6 +530,8 @@ class BolViewModel(
                         errorMessage = e.localizedMessage ?: "Audio translation failed.",
                     )
                 }
+            } finally {
+                isProcessingAudio.set(false)
             }
         }
     }
@@ -468,6 +541,11 @@ class BolViewModel(
         if (clean.isEmpty()) return
         val state = _uiState.value
         val room = state.activeRoom ?: return
+        if (room.status == RoomStatus.ENDED.name) {
+            _uiState.update { it.copy(infoMessage = "This call has ended. Return to the lobby to start a new call.") }
+            return
+        }
+        if (state.callPhase == CallPhase.TRANSLATING) return
         speechEngine.stop()
         _uiState.update {
             it.copy(
@@ -494,7 +572,9 @@ class BolViewModel(
                         targetLang = state.targetLang.code,
                         originalText = clean,
                         translatedText = finalTranslation,
-                    )
+                    ).onFailure { err ->
+                        handleFailure(err, "Translated locally, but could not sync caption.")
+                    }
                     speakText(finalTranslation, state.targetLang, state.avatarStyle)
                 } else {
                     _uiState.update {

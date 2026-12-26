@@ -152,7 +152,13 @@ class GeminiTranslationService {
         if (jsonText.isBlank()) {
             throw IllegalStateException("Translation returned an empty response.")
         }
-        val parsed = JSONObject(jsonText)
+        val cleanedJson = stripJsonCodeFences(jsonText)
+        val parsed = try {
+            JSONObject(cleanedJson)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to parse translation JSON: $cleanedJson", e)
+            throw IllegalStateException("Could not read translation response. Please try again.", e)
+        }
         val original = parsed.optString("originalText").trim()
         val translated = parsed.optString("translatedText").trim()
         if (original.isBlank() && translated.isBlank()) {
@@ -162,6 +168,17 @@ class GeminiTranslationService {
             originalText = original.ifBlank { "(Voice message)" },
             translatedText = translated.ifBlank { original },
         )
+    }
+
+    private fun stripJsonCodeFences(raw: String): String {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("```")) return trimmed
+        return trimmed
+            .removePrefix("```json")
+            .removePrefix("```JSON")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
     }
 
     fun streamTextTranslation(

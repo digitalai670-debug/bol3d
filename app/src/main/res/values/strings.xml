@@ -7,7 +7,7 @@
     <string name="label_your_name">Display name</string>
     <string name="placeholder_name">Enter your name</string>
     <string name="label_spoken_language">I speak</string>
-    <string name="label_target_language">I want to hear</string>
+    <string name="label_target_language">I hear</string>
     <string name="label_choose_avatar">3D Avatar</string>
     <string name="avatar_male">Zain (Male)</string>
     <string name="avatar_female">Aisha (Female)</string>

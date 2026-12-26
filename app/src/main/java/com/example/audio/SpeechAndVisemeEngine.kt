@@ -57,6 +57,11 @@ class SpeechAndVisemeEngine(
                     _speaking.value = false
                 }
 
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    Log.w(TAG, "TTS error code=$errorCode for utterance=$utteranceId")
+                    _speaking.value = false
+                }
+
                 override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
                     // Keep active lip-sync energy aligned to live speech boundary ticks.
                     if (_speaking.value) {
@@ -93,15 +98,31 @@ class SpeechAndVisemeEngine(
             val engine = tts
             if (engine != null) {
                 val targetLocale = language.toLocale()
-                val availability = engine.setLanguage(targetLocale)
+                val availability = try {
+                    engine.setLanguage(targetLocale)
+                } catch (e: Exception) {
+                    Log.w(TAG, "TTS setLanguage failed for ${language.localeTag}", e)
+                    TextToSpeech.LANG_NOT_SUPPORTED
+                }
                 if (availability == TextToSpeech.LANG_MISSING_DATA || availability == TextToSpeech.LANG_NOT_SUPPORTED) {
                     _ttsNotice.value = "${language.name} voice pack unavailable on device; playing lip-sync preview."
-                    engine.setLanguage(Locale.US)
+                    try {
+                        engine.setLanguage(Locale.US)
+                    } catch (_: Exception) {
+                    }
                 } else {
-                    engine.setPitch(if (avatarStyle == AvatarStyle.MALE) 0.92f else 1.12f)
-                    engine.setSpeechRate(0.98f)
-                    val res = engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-                    audioDispatched = res == TextToSpeech.SUCCESS
+                    try {
+                        engine.setPitch(if (avatarStyle == AvatarStyle.MALE) 0.92f else 1.12f)
+                        engine.setSpeechRate(0.98f)
+                        val res = engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+                        audioDispatched = res == TextToSpeech.SUCCESS
+                        if (!audioDispatched) {
+                            _ttsNotice.value = "Audio playback unavailable; showing lip-sync animation."
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "TTS speak failed", e)
+                        _ttsNotice.value = "Audio playback unavailable; showing lip-sync animation."
+                    }
                 }
             }
         } else {

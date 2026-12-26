@@ -1,0 +1,6 @@
+{
+  "summary":  "End-to-end readiness and hardening plan for Bol3D APKs built on GitHub Actions and installed on Android phones, covering signing SHA-1 diagnostics, Android 11+ TTS visibility, thread-safe audio capture, call/room edge cases, and deep link handling while preserving strict Google Sign-In and Firebase sync.",
+  "updatedAt":  "2026-12-26T08:39:11.536210639Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

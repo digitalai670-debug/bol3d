@@ -32,6 +32,7 @@ class AudioCaptureManager {
     private val _telemetry = MutableStateFlow(MicTelemetry())
     val telemetry: StateFlow<MicTelemetry> = _telemetry.asStateFlow()
 
+    private val bufferLock = Any()
     @Volatile
     private var recordingFlag = false
     private var pcmBuffer = ByteArrayOutputStream()
@@ -66,7 +67,9 @@ class AudioCaptureManager {
             return@withContext Result.failure(IllegalStateException("Unable to initialize microphone recorder."))
         }
 
-        pcmBuffer = ByteArrayOutputStream()
+        synchronized(bufferLock) {
+            pcmBuffer = ByteArrayOutputStream()
+        }
         audioRecord = recorder
         recordingFlag = true
         _telemetry.value = MicTelemetry(active = true, level = 0.08f)
@@ -82,12 +85,14 @@ class AudioCaptureManager {
                 val read = recorder.read(shortChunk, 0, shortChunk.size)
                 if (read > 0) {
                     var sumSq = 0.0
-                    for (i in 0 until read) {
-                        val s = shortChunk[i]
-                        pcmBuffer.write(s.toInt() and 0xFF)
-                        pcmBuffer.write((s.toInt() ushr 8) and 0xFF)
-                        val norm = s / 32768.0
-                        sumSq += norm * norm
+                    synchronized(bufferLock) {
+                        for (i in 0 until read) {
+                            val s = shortChunk[i]
+                            pcmBuffer.write(s.toInt() and 0xFF)
+                            pcmBuffer.write((s.toInt() ushr 8) and 0xFF)
+                            val norm = s / 32768.0
+                            sumSq += norm * norm
+                        }
                     }
                     val rms = sqrt(sumSq / read).toFloat()
                     val level = (rms * 5.2f).coerceIn(0f, 1f)
@@ -131,7 +136,11 @@ class AudioCaptureManager {
 
     fun stopAndBuildWav(): ByteArray {
         recordingFlag = false
-        val pcm = synchronized(this) { pcmBuffer.toByteArray() }
+        val pcm = synchronized(bufferLock) {
+            val bytes = pcmBuffer.toByteArray()
+            pcmBuffer.reset()
+            bytes
+        }
         if (pcm.size < 3200) return ByteArray(0) // Less than ~0.1s
         return pcmToWav(pcm, sampleRate = sampleRate, channels = 1, bitsPerSample = 16)
     }
@@ -139,7 +148,9 @@ class AudioCaptureManager {
     fun cancelRecording(job: Job?) {
         recordingFlag = false
         job?.cancel()
-        pcmBuffer.reset()
+        synchronized(bufferLock) {
+            pcmBuffer.reset()
+        }
         _telemetry.value = MicTelemetry(active = false, level = 0f)
     }
 
