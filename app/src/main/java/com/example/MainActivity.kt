@@ -90,17 +90,14 @@ private fun BolAppContent(initialRoomCode: String?) {
     }
 
     val user = currentUser
-    if (user == null) {
-        AuthScreen(onAuthSuccess = { currentUser = Firebase.auth.currentUser })
-    } else {
-        val uid = user.uid
-        key(uid) {
-            BolAuthenticatedShell(
-                currentUserId = uid,
-                initialDisplayName = user.displayName ?: "",
-                initialRoomCode = initialRoomCode,
-            )
-        }
+    val uid = user?.uid ?: "guest-local-user"
+    val displayName = user?.displayName?.takeIf { it.isNotBlank() } ?: "Guest"
+    key(uid) {
+        BolAuthenticatedShell(
+            currentUserId = uid,
+            initialDisplayName = displayName,
+            initialRoomCode = initialRoomCode,
+        )
     }
 }
 
